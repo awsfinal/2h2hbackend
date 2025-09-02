@@ -2,41 +2,162 @@ const { BedrockRuntimeClient, InvokeModelCommand } = require('@aws-sdk/client-be
 
 class BedrockService {
   constructor() {
-    // AWS 자격 증명 설정
     const config = {
       region: process.env.AWS_REGION || 'us-east-1'
     };
 
-    // 환경 변수가 있는 경우에만 자격 증명 추가
     if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
       config.credentials = {
         accessKeyId: process.env.AWS_ACCESS_KEY_ID,
         secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY
       };
 
-      // 세션 토큰이 있는 경우 추가 (임시 자격 증명용)
       if (process.env.AWS_SESSION_TOKEN) {
         config.credentials.sessionToken = process.env.AWS_SESSION_TOKEN;
       }
     }
 
     this.client = new BedrockRuntimeClient(config);
-
-    // Claude 3 Haiku 모델 사용 (안정적이고 빠름)
     this.modelId = 'anthropic.claude-3-haiku-20240307-v1:0';
 
     console.log(`🤖 Bedrock 클라이언트 초기화: ${config.region}`);
-    console.log(`📍 모델 ID: ${this.modelId}`);
-    console.log(`🔑 자격 증명: ${config.credentials ? '환경변수 사용' : 'IAM 역할 사용'}`);
   }
 
-  /**
-   * 건축물의 철학과 역사를 생성합니다
-   * @param {Object} buildingInfo - 건물 정보
-   * @param {Object} locationInfo - 위치 정보
-   * @param {Object} userContext - 사용자 컨텍스트
-   * @returns {Promise<Object>} 생성된 철학·역사 정보
-   */
+  async analyzePhotoWithTopic(buildingInfo, locationInfo, selectedTopic) {
+    try {
+      console.log(`🤖 베드락 주제별 분석 시작: ${selectedTopic}`);
+      
+      const topicPrompts = {
+        philosophy: `"${buildingInfo.name}"의 건축 철학과 사상에 대해 구체적으로 설명해주세요. 
+이 건물만의 고유한 건축 철학과 원리, 공간 배치와 구조에 담긴 의미, 건축적 상징성과 철학적 배경을 중심으로 설명해주세요. 
+일반적인 경복궁 설명이 아닌 "${buildingInfo.name}"만의 특별한 특징을 중심으로 답변해주세요.`,
+        
+        history: `"${buildingInfo.name}"의 역사적 맥락과 배경에 대해 구체적으로 설명해주세요.
+이 건물의 건립 당시 역사적 배경과 목적, 관련된 주요 역사적 사건과 인물들, 시대적 변천사와 의미를 중심으로 설명해주세요.
+일반적인 경복궁 설명이 아닌 "${buildingInfo.name}"만의 특별한 역사를 중심으로 답변해주세요.`,
+        
+        culture: `"${buildingInfo.name}"의 문화적 가치와 특징에 대해 구체적으로 설명해주세요.
+이 건물만의 문화적 특징, 예술적 가치, 문화적 영향과 의미를 중심으로 설명해주세요.
+일반적인 경복궁 설명이 아닌 "${buildingInfo.name}"만의 특별한 문화적 가치를 중심으로 답변해주세요.`,
+        
+        modern: `"${buildingInfo.name}"의 현대적 해석과 의미에 대해 구체적으로 설명해주세요.
+이 건물이 현재 우리에게 주는 교훈과 의미, 전통과 현대의 연결점을 중심으로 설명해주세요.
+일반적인 경복궁 설명이 아닌 "${buildingInfo.name}"만의 특별한 현대적 의미를 중심으로 답변해주세요.`
+      };
+
+      const topicPrompt = topicPrompts[selectedTopic] || topicPrompts.philosophy;
+      
+      const fullPrompt = `당신은 한국의 전통 건축과 역사에 대한 전문가입니다.
+
+## 건물 정보
+- 건물명: ${buildingInfo.name} (${buildingInfo.nameEn || 'Unknown'})
+- 건립연도: ${buildingInfo.buildYear || '조선시대'}
+- 문화재: ${buildingInfo.culturalProperty || '문화재'}
+- 특징: ${buildingInfo.features?.join(', ') || '전통 건축'}
+- 설명: ${buildingInfo.detailedDescription || '경복궁의 중요한 건물입니다.'}
+
+## 위치 정보
+- 주소: ${locationInfo.address || '경복궁 내부'}
+- GPS: ${locationInfo.latitude?.toFixed(6)}, ${locationInfo.longitude?.toFixed(6)}
+
+${topicPrompt}
+
+다음 형식으로 한국어로 응답해주세요:
+- 간결하고 이해하기 쉽게 설명
+- 3-4개의 주요 포인트로 구성
+- 각 포인트는 2-3문장으로 설명
+- 전문적이지만 일반인도 이해할 수 있는 수준`;
+
+      const command = new InvokeModelCommand({
+        modelId: this.modelId,
+        contentType: 'application/json',
+        accept: 'application/json',
+        body: JSON.stringify({
+          anthropic_version: 'bedrock-2023-05-31',
+          max_tokens: 1000,
+          temperature: 0.7,
+          messages: [
+            {
+              role: 'user',
+              content: fullPrompt
+            }
+          ]
+        })
+      });
+
+      const response = await this.client.send(command);
+      const responseBody = JSON.parse(new TextDecoder().decode(response.body));
+      
+      if (responseBody.content && responseBody.content[0] && responseBody.content[0].text) {
+        const analysis = responseBody.content[0].text;
+        console.log('✅ 베드락 주제별 분석 완료');
+        
+        return {
+          success: true,
+          topic: selectedTopic,
+          buildingName: buildingInfo.name,
+          analysis: analysis,
+          timestamp: new Date().toISOString()
+        };
+      } else {
+        throw new Error('베드락 응답 형식 오류');
+      }
+
+    } catch (error) {
+      console.error('❌ 베드락 주제별 분석 오류:', error);
+      return {
+        success: false,
+        topic: selectedTopic,
+        buildingName: buildingInfo.name,
+        analysis: `${buildingInfo.name}에 대한 ${selectedTopic} 분석을 수행하는 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.`,
+        error: error.message
+      };
+    }
+  }
+
+  async analyzeBuilding(prompt) {
+    try {
+      console.log('🤖 베드락 분석 시작');
+      
+      const fullPrompt = `당신은 한국의 전통 건축과 역사에 대한 전문가입니다. 경복궁의 건축물에 대해 깊이 있는 해석을 제공해주세요.
+
+${prompt}
+
+다음 형식으로 한국어로 응답해주세요:
+- 간결하고 이해하기 쉽게 설명
+- 3-4개의 주요 포인트로 구성
+- 각 포인트는 2-3문장으로 설명
+- 전문적이지만 일반인도 이해할 수 있는 수준`;
+
+      const command = new InvokeModelCommand({
+        modelId: this.modelId,
+        contentType: 'application/json',
+        accept: 'application/json',
+        body: JSON.stringify({
+          anthropic_version: 'bedrock-2023-05-31',
+          max_tokens: 1000,
+          temperature: 0.7,
+          messages: [
+            {
+              role: 'user',
+              content: fullPrompt
+            }
+          ]
+        })
+      });
+
+      const response = await this.client.send(command);
+      const responseBody = JSON.parse(new TextDecoder().decode(response.body));
+      
+      console.log('✅ 베드락 응답 완료');
+      return responseBody.content[0].text;
+
+    } catch (error) {
+      console.error('❌ 베드락 분석 오류:', error);
+      throw error;
+    }
+  }
+
   async generateBuildingPhilosophy(buildingInfo, locationInfo, userContext = {}) {
     try {
       const prompt = this.createPrompt(buildingInfo, locationInfo, userContext);
@@ -70,15 +191,10 @@ class BedrockService {
 
     } catch (error) {
       console.error('❌ Bedrock 서비스 오류:', error);
-
-      // 폴백: 기본 정보 반환
       return this.getFallbackResponse(buildingInfo);
     }
   }
 
-  /**
-   * Bedrock용 프롬프트 생성
-   */
   createPrompt(buildingInfo, locationInfo, userContext) {
     const currentTime = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' });
 
@@ -89,9 +205,7 @@ class BedrockService {
 - **현재 위치**: ${locationInfo.address || '경복궁 내부'}
 - **GPS 좌표**: ${locationInfo.latitude?.toFixed(6)}, ${locationInfo.longitude?.toFixed(6)}
 - **건물과의 거리**: ${locationInfo.distanceToBuilding || 0}m
-- **방위각**: ${locationInfo.heading ? Math.round(locationInfo.heading) + '°' : '미상'}
 - **촬영 시간**: ${currentTime}
-- **기기 타입**: ${userContext.deviceType || 'Unknown'}
 
 ## 🏛️ 건물 기본 정보
 - **건립 연도**: ${buildingInfo.buildYear || '미상'}
@@ -123,16 +237,11 @@ class BedrockService {
 - 방문자에게 전하고 싶은 메시지
 
 **응답 길이**: 각 섹션당 2-3문단, 총 400-600자
-**톤**: 교육적이면서도 흥미롭게, 전문적이지만 이해하기 쉽게
-**특별 요청**: 현재 GPS 위치와 시간을 고려한 개인화된 해석 포함`;
+**톤**: 교육적이면서도 흥미롭게, 전문적이지만 이해하기 쉽게`;
   }
 
-  /**
-   * Bedrock 응답 파싱
-   */
   parseResponse(generatedContent, buildingInfo) {
     try {
-      // 섹션별로 파싱 시도
       const sections = {
         philosophy: this.extractSection(generatedContent, '🏛️ 건축 철학', '📚 역사적 맥락'),
         history: this.extractSection(generatedContent, '📚 역사적 맥락', '🎨 문화적 가치'),
@@ -176,9 +285,6 @@ class BedrockService {
     }
   }
 
-  /**
-   * 텍스트에서 특정 섹션 추출
-   */
   extractSection(text, startMarker, endMarker) {
     const startIndex = text.indexOf(startMarker);
     if (startIndex === -1) return null;
@@ -193,38 +299,82 @@ class BedrockService {
     return text.substring(contentStart, endIndex).trim();
   }
 
-  /**
-   * Bedrock 실패 시 폴백 응답
-   */
   getFallbackResponse(buildingInfo) {
     return {
       success: false,
       buildingName: buildingInfo.name,
       content: {
-        philosophy: `${buildingInfo.name}은 조선시대의 건축 철학과 왕실의 권위를 상징하는 건물입니다. 정교한 공간 배치와 아름다운 구조를 통해 조선 왕조의 이상과 가치관을 표현하고 있습니다.`,
-        history: `${buildingInfo.buildYear || '조선시대'}에 건립된 이 건물은 경복궁의 중요한 구성 요소로서 왕실의 일상과 국정 운영에 핵심적인 역할을 담당했습니다.`,
-        culture: `${buildingInfo.culturalProperty || '문화재'}로 지정된 이 건축물은 조선시대의 뛰어난 건축 기술과 예술적 감각을 보여주는 소중한 문화유산입니다.`,
-        modern: `현재 우리에게 ${buildingInfo.name}은 전통과 현대를 잇는 다리 역할을 하며, 우리 조상들의 지혜와 미적 감각을 배울 수 있는 살아있는 교육장입니다.`
+        philosophy: `${buildingInfo.name}은 조선시대의 건축 철학과 왕실의 권위를 상징하는 건물입니다.`,
+        history: `${buildingInfo.buildYear || '조선시대'}에 건립된 이 건물은 경복궁의 중요한 구성 요소입니다.`,
+        culture: `${buildingInfo.culturalProperty || '문화재'}로 지정된 이 건축물은 조선시대의 뛰어난 건축 기술을 보여줍니다.`,
+        modern: `현재 우리에게 ${buildingInfo.name}은 전통과 현대를 잇는 다리 역할을 합니다.`
       },
       fallback: true,
       error: 'Bedrock 서비스 일시적 오류'
     };
   }
 
-  /**
-   * 건물별 맞춤형 키워드 생성
-   */
-  getBuildingKeywords(buildingId) {
-    const keywords = {
-      gyeonghoeru: ['연회', '외교', '누각', '연못', '조선 외교사'],
-      geunjeongjeon: ['정전', '왕권', '조회', '국정', '조선 정치'],
-      sajeongjeon: ['편전', '일상 정무', '실무', '왕의 업무'],
-      gangnyeongjeon: ['침전', '왕의 생활', '사적 공간', '휴식'],
-      gyotaejeon: ['왕비', '여성 공간', '꽃담', '궁중 생활'],
-      jagyeongjeon: ['대왕대비', '어른 공경', '효', '가족']
-    };
+  async chatWithBot(message, conversationHistory = []) {
+    try {
+      console.log(`🤖 챗봇 요청 처리: ${message}`);
 
-    return keywords[buildingId] || ['경복궁', '조선시대', '전통 건축'];
+      // 대화 히스토리를 포함한 프롬프트 구성
+      let conversationContext = '';
+      if (conversationHistory.length > 0) {
+        conversationContext = conversationHistory.map(msg => 
+          `${msg.role === 'user' ? '사용자' : '챗봇'}: ${msg.content}`
+        ).join('\n');
+      }
+
+      const prompt = `당신은 경복궁과 한국 전통 문화에 대한 전문 가이드입니다. 
+친근하고 정확한 정보를 제공해주세요.
+
+${conversationContext ? `이전 대화:\n${conversationContext}\n\n` : ''}
+
+사용자 질문: ${message}
+
+답변:`;
+
+      const params = {
+        modelId: this.modelId,
+        contentType: 'application/json',
+        accept: 'application/json',
+        body: JSON.stringify({
+          anthropic_version: 'bedrock-2023-05-31',
+          max_tokens: 1000,
+          messages: [
+            {
+              role: 'user',
+              content: prompt
+            }
+          ]
+        })
+      };
+
+      const command = new InvokeModelCommand(params);
+      const response = await this.client.send(command);
+      
+      const responseBody = JSON.parse(new TextDecoder().decode(response.body));
+      const botResponse = responseBody.content[0].text;
+
+      console.log(`✅ 챗봇 응답 생성 완료`);
+
+      return {
+        success: true,
+        response: botResponse,
+        timestamp: new Date().toISOString()
+      };
+
+    } catch (error) {
+      console.error('❌ 챗봇 서비스 오류:', error);
+      
+      return {
+        success: false,
+        error: error.message,
+        response: "죄송합니다. 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해주세요.",
+        timestamp: new Date().toISOString()
+      };
+    }
   }
 }
 

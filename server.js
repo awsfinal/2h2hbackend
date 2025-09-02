@@ -5,6 +5,7 @@ const multer = require('multer');
 const path = require('path');
 const axios = require('axios');
 const BedrockService = require('./services/bedrockService');
+const polygonService = require('./services/polygonService');
 const { Sequelize } = require('sequelize');
 const { TouristSpot } = require('./models/database');
 const { google } = require('googleapis');
@@ -35,13 +36,6 @@ async function loadOAuthSecrets() {
     
     oauthSecrets = JSON.parse(response.SecretString);
     
-    // Google OAuth 클라이언트 초기화
-    oauth2Client = new google.auth.OAuth2(
-      oauthSecrets.GOOGLE_CLIENT_ID,
-      oauthSecrets.GOOGLE_CLIENT_SECRET,
-      'https://www.jjikgeo.com/api/auth/google/callback'
-    );
-    
     console.log('✅ Google OAuth 설정 로드 완료');
   } catch (error) {
     console.error('❌ OAuth Secrets 로드 실패:', error);
@@ -51,13 +45,14 @@ async function loadOAuthSecrets() {
       GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET || 'fallback-secret',
       JWT_SECRET: process.env.JWT_SECRET || 'fallback-jwt-secret'
     };
-    
-    oauth2Client = new google.auth.OAuth2(
-      oauthSecrets.GOOGLE_CLIENT_ID,
-      oauthSecrets.GOOGLE_CLIENT_SECRET,
-      'https://www.jjikgeo.com/api/auth/google/callback'
-    );
   }
+  
+  // Google OAuth 클라이언트 초기화 (한 번만)
+  oauth2Client = new google.auth.OAuth2(
+    oauthSecrets.GOOGLE_CLIENT_ID,
+    oauthSecrets.GOOGLE_CLIENT_SECRET,
+    'https://www.jjikgeo.com/api/auth/google/callback'
+  );
 }
 
 // RDS 연결 설정 (PostgreSQL)
@@ -78,10 +73,10 @@ const sequelize = new Sequelize(
     },
     dialectOptions: {
       connectTimeout: 60000,
-      ssl: process.env.NODE_ENV === 'production' ? {
+      ssl: {
         require: true,
         rejectUnauthorized: false
-      } : false
+      }
     }
   }
 );
@@ -1950,7 +1945,150 @@ app.post('/api/auth/logout', (req, res) => {
   }
 });
 
+// 🤖 챗봇 API 엔드포인트
+app.post('/api/chatbot', async (req, res) => {
+  try {
+    const { message, conversationHistory } = req.body;
+
+    if (!message || message.trim() === '') {
+      return res.status(400).json({
+        success: false,
+        error: '메시지를 입력해주세요.'
+      });
+    }
+
+    console.log(`🤖 챗봇 요청: ${message}`);
+
+    const result = await bedrockService.chatWithBot(message, conversationHistory || []);
+
+    if (result.success) {
+      console.log(`✅ 챗봇 응답 생성 완료`);
+      res.json({
+        success: true,
+        response: result.response,
+        timestamp: result.timestamp
+      });
+    } else {
+      throw new Error(result.error);
+    }
+  } catch (error) {
+    console.error('❌ 챗봇 API 오류:', error);
+    res.status(500).json({
+      success: false,
+      error: '챗봇 서비스에 일시적인 오류가 발생했습니다.',
+      response: "죄송합니다. 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
+    });
+  }
+});
+
 // 서버 시작
+// Health check 엔드포인트
+app.get('/api/health', (req, res) => {
+  res.status(200).json({ status: 'healthy', timestamp: new Date().toISOString() });
+});
+
+// 베드락 주제별 사진 분석 API
+app.post('/api/analyze-photo-topic', upload.single('photo'), async (req, res) => {
+  try {
+    const { latitude, longitude, selectedTopic, buildingName: providedBuildingName } = req.body;
+
+    console.log(`🎯 베드락 주제별 분석 요청: ${selectedTopic}`);
+
+    if (!selectedTopic) {
+      return res.status(400).json({
+        success: false,
+        message: '분석할 주제를 선택해주세요.'
+      });
+    }
+
+    // 건물명 결정 (전달받은 건물명 우선 사용)
+    let buildingName = providedBuildingName || '경복궁 건물';
+    
+    if (providedBuildingName) {
+      console.log(`🏛️ 전달받은 건물명 사용: ${buildingName}`);
+    } else {
+      // 폴리곤에서 건물명 가져오기
+      try {
+        const building = polygonService.checkLocation(parseFloat(latitude), parseFloat(longitude));
+        if (building && building.isInside) {
+          buildingName = building.name;
+          console.log(`🏛️ 폴리곤에서 건물명 획득: ${buildingName}`);
+        } else {
+          console.log('⚠️ 폴리곤 체크: 건물 외부 또는 매칭 실패');
+        }
+      } catch (error) {
+        console.log('⚠️ 폴리곤 체크 실패, 기본 건물명 사용:', error.message);
+      }
+    }
+
+    // 간단한 주제별 프롬프트 생성
+    const topicPrompts = {
+      philosophy: `"${buildingName}"의 건축 철학과 사상에 대해 구체적으로 설명해주세요. 
+이 건물만의 고유한 건축 철학과 원리, 공간 배치와 구조에 담긴 의미를 중심으로 3-4개 포인트로 설명해주세요.`,
+      
+      history: `"${buildingName}"의 역사적 맥락과 배경에 대해 구체적으로 설명해주세요.
+이 건물의 건립 당시 역사적 배경과 목적, 관련된 주요 역사적 사건과 인물들을 중심으로 3-4개 포인트로 설명해주세요.`,
+      
+      culture: `"${buildingName}"의 문화적 가치와 특징에 대해 구체적으로 설명해주세요.
+이 건물만의 문화적 특징, 예술적 가치, 문화적 영향과 의미를 중심으로 3-4개 포인트로 설명해주세요.`,
+      
+      modern: `"${buildingName}"의 현대적 해석과 의미에 대해 구체적으로 설명해주세요.
+이 건물이 현재 우리에게 주는 교훈과 의미, 전통과 현대의 연결점을 중심으로 3-4개 포인트로 설명해주세요.`
+    };
+
+    const prompt = topicPrompts[selectedTopic] || topicPrompts.philosophy;
+
+    try {
+      // 베드락 서비스 호출
+      const BedrockService = require('./services/bedrockService');
+      const bedrockService = new BedrockService();
+      const analysis = await bedrockService.analyzeBuilding(prompt);
+
+      console.log('✅ 베드락 분석 성공');
+      res.json({
+        success: true,
+        topic: selectedTopic,
+        buildingName: buildingName,
+        analysis: analysis,
+        timestamp: new Date().toISOString()
+      });
+    } catch (bedrockError) {
+      console.error('❌ 베드락 호출 실패:', bedrockError.message);
+      
+      // 베드락 실패 시 임시 응답
+      const mockAnalysis = `${selectedTopic} 주제에 대한 분석입니다.
+
+1. **첫 번째 포인트**: 경복궁의 ${selectedTopic} 관련 특징을 설명합니다.
+
+2. **두 번째 포인트**: 역사적 맥락과 의미를 다룹니다.
+
+3. **세 번째 포인트**: 현재적 가치와 의미를 설명합니다.
+
+(베드락 서비스 일시 중단으로 임시 응답을 제공합니다)`;
+
+      res.json({
+        success: true,
+        topic: selectedTopic,
+        analysis: mockAnalysis,
+        message: '임시 분석 완료'
+      });
+    }
+
+  } catch (error) {
+    console.error('❌ 베드락 주제별 분석 오류:', error);
+    res.status(500).json({
+      success: false,
+      message: '베드락 분석 중 오류가 발생했습니다.',
+      error: error.message
+    });
+  }
+});
+
+// 간단한 테스트 엔드포인트
+app.get('/api/test-connection', (req, res) => {
+  res.json({ status: 'ok', message: 'Backend connected successfully', timestamp: new Date().toISOString() });
+});
+
 app.listen(PORT, '0.0.0.0', async () => {
   console.log(`경복궁 건물 인식 API 서버가 포트 ${PORT}에서 실행 중입니다.`);
   console.log(`API 엔드포인트:`);
@@ -1958,6 +2096,7 @@ app.listen(PORT, '0.0.0.0', async () => {
   console.log(`- GET /api/community/debug : 커뮤니티 데이터 디버깅`);
   console.log(`- POST /api/check-location : 위치 확인`);
   console.log(`- POST /api/analyze-photo : 사진 분석`);
+  console.log(`- POST /api/chatbot : 챗봇 대화 (AWS Bedrock)`);
   console.log(`- GET /api/building/:id : 건물 정보 조회`);
   console.log(`- GET /api/buildings : 모든 건물 목록`);
   console.log(`- POST /api/philosophy/:id : 건물 철학 생성 (AWS Bedrock)`);
@@ -2384,7 +2523,7 @@ app.get('/api/stamp/unesco-spots', async (req, res) => {
         address: spot.address || '',
         tel: spot.tel || '',
         homepage: spot.homepage || '',
-        distance: spot.distance || 0,
+        distance: spot.distance ? Math.round(spot.distance * 10) / 10 : 0,
         area_name: spot.area_name || '서울',
         spot_category: spot.spot_category || '문화재',
         area_code: spot.area_code || null,
@@ -2417,39 +2556,7 @@ app.get('/api/stamp/unesco-spots', async (req, res) => {
     });
   }
 });
-        popular: true,
-        image: spot.image_url || '/image/default-tourist-spot.jpg',
-        rating: generateRating(spot),
-        reviews: generateReviews(spot),
-        address: spot.address || '',
-        tel: spot.tel || '',
-        homepage: spot.homepage || '',
-        distance: spot.distance || 0,
-        area_name: spot.area_name || '서울',
-        spot_category: spot.spot_category || '문화재',
-        area_code: spot.area_code || null,
-        unesco: true
-      };
-    });
 
-    res.json({
-      success: true,
-      message: 'UNESCO 사이트 조회 완료',
-      data: unescoData,
-      count: unescoData.length,
-      source: 'RDS UNESCO Sites'
-    });
-  } catch (error) {
-    console.error('UNESCO 사이트 조회 오류:', error);
-    res.status(500).json({
-      success: false,
-      message: 'UNESCO 사이트 조회 실패',
-      error: error.message
-    });
-  }
-});
-
-// GPS 기반 가까운 관광지 조회 (메인 페이지용)
 app.get('/api/tourist-spots/nearby', async (req, res) => {
   try {
     const { latitude, longitude, limit = 3 } = req.query;
@@ -2486,6 +2593,47 @@ app.get('/api/tourist-spots/nearby', async (req, res) => {
 });
 
 // 관광지 상세 정보 조회 (contentId 기반)
+app.get('/api/building-info/:contentId', async (req, res) => {
+  try {
+    const { contentId } = req.params;
+    
+    if (!contentId) {
+      return res.status(400).json({
+        success: false,
+        message: 'contentId가 필요합니다.'
+      });
+    }
+
+    console.log(`🔍 건물 정보 조회: ${contentId}`);
+    
+    // 직접 데이터베이스에서 조회
+    const spot = await TouristSpot.findOne({
+      where: { content_id: contentId }
+    });
+
+    if (!spot) {
+      return res.status(404).json({
+        success: false,
+        message: '건물 정보를 찾을 수 없습니다.'
+      });
+    }
+
+    console.log(`✅ 건물 정보 조회 완료: ${spot.title}`);
+
+    res.json({
+      success: true,
+      message: '건물 정보 조회 완료',
+      data: spot
+    });
+  } catch (error) {
+    console.error('건물 정보 조회 오류:', error);
+    res.status(500).json({
+      success: false,
+      message: '건물 정보 조회 중 오류가 발생했습니다.'
+    });
+  }
+});
+
 app.get('/api/tourist-spots/:contentId', async (req, res) => {
   try {
     const { contentId } = req.params;
@@ -2664,6 +2812,93 @@ app.get('/api/tourist-spots/category/:categoryType', async (req, res) => {
     res.status(500).json({ error: '카테고리별 관광지 조회에 실패했습니다.' });
   }
 });
+
+// 날씨 API는 별도 서버에서 처리
+// 날씨 API는 별도 서버에서 처리
+app.get('/api/weather', (req, res) => {
+  res.status(404).json({ error: 'Weather API moved to dedicated service' });
+});
+
+// 서버 시작
+          humidity,
+          sky,
+          pty
+        },
+        hourly: hourlyData,
+        forecast: []
+      });
+    } else {
+      throw new Error('기상청 API 오류');
+    }
+
+  } catch (error) {
+    console.error('❌ 날씨 API 오류:', error);
+    
+    // 기본 날씨 데이터 반환
+    const currentHour = new Date().getHours();
+    const defaultHourly = [];
+    for (let i = 0; i < 8; i++) {
+      const hour = (currentHour + i) % 24;
+      const tempVariation = Math.sin(i * 0.5) * 2;
+      defaultHourly.push({
+        time: `${String(hour).padStart(2, '0')}:00`,
+        temp: Math.round(15 + tempVariation),
+        sky: 1,
+        pty: 0
+      });
+    }
+    
+    res.json({
+      success: true,
+      current: {
+        temperature: 15,
+        humidity: 60,
+        sky: 1,
+        pty: 0
+      },
+      hourly: defaultHourly,
+      forecast: []
+    });
+  }
+});
+
+// 좌표를 기상청 격자 좌표로 변환하는 함수
+function convertToGrid(lat, lng) {
+  const RE = 6371.00877;
+  const GRID = 5.0;
+  const SLAT1 = 30.0;
+  const SLAT2 = 60.0;
+  const OLON = 126.0;
+  const OLAT = 38.0;
+  const XO = 43;
+  const YO = 136;
+
+  const DEGRAD = Math.PI / 180.0;
+  const re = RE / GRID;
+  const slat1 = SLAT1 * DEGRAD;
+  const slat2 = SLAT2 * DEGRAD;
+  const olon = OLON * DEGRAD;
+  const olat = OLAT * DEGRAD;
+
+  let sn = Math.tan(Math.PI * 0.25 + slat2 * 0.5) / Math.tan(Math.PI * 0.25 + slat1 * 0.5);
+  sn = Math.log(Math.cos(slat1) / Math.cos(slat2)) / Math.log(sn);
+  let sf = Math.tan(Math.PI * 0.25 + slat1 * 0.5);
+  sf = Math.pow(sf, sn) * Math.cos(slat1) / sn;
+  let ro = Math.tan(Math.PI * 0.25 + olat * 0.5);
+  ro = re * sf / Math.pow(ro, sn);
+
+  let ra = Math.tan(Math.PI * 0.25 + (lat) * DEGRAD * 0.5);
+  ra = re * sf / Math.pow(ra, sn);
+  let theta = lng * DEGRAD - olon;
+  if (theta > Math.PI) theta -= 2.0 * Math.PI;
+  if (theta < -Math.PI) theta += 2.0 * Math.PI;
+  theta *= sn;
+
+  const x = Math.floor(ra * Math.sin(theta) + XO + 0.5);
+  const y = Math.floor(ro - ra * Math.cos(theta) + YO + 0.5);
+
+  return { x, y };
+}
 
 // 프론트엔드 정적 파일 서빙 (API 라우트 뒤에 배치)
 app.use(express.static(path.join(__dirname, '../front/build')));
